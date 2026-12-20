@@ -1774,7 +1774,9 @@
         switch error.code {
         case .serverRecordChanged:
           guard let serverRecord = error.serverRecord else { continue }
-          await upsertFromServerRecord(serverRecord)
+          await upsertFromServerRecord(
+            recordWithLoadableAssets(serverRecord, syncEngine: syncEngine)
+          )
           newPendingRecordZoneChanges.append(.saveRecord(failedRecord.recordID))
 
         case .zoneNotFound:
@@ -2173,6 +2175,23 @@
         }
         try open(table)
       }
+    }
+
+    /// The server record of a save conflict arrives without its asset files, so upserting it would
+    /// write no data for those columns. Fetches the record again, which downloads its assets.
+    /// Returns the given record when it has no such asset or the fetch fails.
+    private func recordWithLoadableAssets(
+      _ record: CKRecord,
+      syncEngine: any SyncEngineProtocol
+    ) async -> CKRecord {
+      let hasUnloadableAsset = record.allKeys().contains { key in
+        guard let asset = record[key] as? CKAsset else { return false }
+        return (try? asset.fileURL.map { try dataManager.wrappedValue.load($0) }) == nil
+      }
+      guard hasUnloadableAsset else { return record }
+      return await withErrorReporting(.sqliteDataCloudKitFailure) {
+        try await syncEngine.database.record(for: record.recordID)
+      } ?? record
     }
 
     private func refreshLastKnownServerRecord(_ record: CKRecord) async {
@@ -2678,8 +2697,17 @@
         .map { columnName in
           if let asset = record[columnName] as? CKAsset {
             @Dependency(\.dataManager) var dataManager
-            return (try? asset.fileURL.map { try dataManager.load($0) })?
-              .queryFragment ?? "NULL"
+            if let data = try? asset.fileURL.map({ try dataManager.load($0) }) {
+              return data.queryFragment
+            }
+            // The asset's file can't be read. Keep the row's current value instead of writing
+            // 'NULL' over it; a row that doesn't exist yet still gets 'NULL'.
+            guard let recordPrimaryKey = record.recordID.recordPrimaryKey
+            else { return "NULL" }
+            return """
+              (SELECT \(quote: columnName) FROM \(T.self) \
+              WHERE \(quote: T.primaryKey.name) = \(bind: recordPrimaryKey))
+              """
           } else {
             return record.encryptedValues[columnName]?.queryFragment ?? "NULL"
           }
